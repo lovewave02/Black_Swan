@@ -2,6 +2,7 @@ use std::fs::remove_dir_all;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use black_swan_state::{PureState, StateMachineReducer};
 use black_swan_storage::{DiskWAL, LogCommand, WalEntry};
 
 fn unique_node_id(prefix: &str) -> String {
@@ -83,6 +84,56 @@ fn wal_next_index_survives_restart() {
         assert_eq!(replayed[2].index, 2);
         assert_submit_graph_id(&replayed[2].command, "after_restart");
     }
+
+    let _ = remove_dir_all(PathBuf::from("storage").join(node_id));
+}
+
+#[test]
+fn wal_replay_reconstructs_fresh_state_after_restart() {
+    let node_id = unique_node_id("wal_replay_state");
+
+    {
+        let wal = DiskWAL::new(&node_id);
+
+        wal.append_command(1, submit_graph("graph_a")).unwrap();
+        wal.append_command(
+            1,
+            LogCommand::DispatchTask {
+                graph_id: "graph_a".to_string(),
+                node_id: "node_1".to_string(),
+                shard_id: "shard_a".to_string(),
+            },
+        )
+        .unwrap();
+        wal.append_command(
+            2,
+            LogCommand::CompleteTask {
+                graph_id: "graph_a".to_string(),
+                node_id: "node_1".to_string(),
+                output: "done".to_string(),
+                success: true,
+            },
+        )
+        .unwrap();
+    }
+
+    let restarted_wal = DiskWAL::new(&node_id);
+    let replayed = restarted_wal.replay().unwrap();
+    let mut recovered_state = PureState::default();
+
+    for entry in &replayed {
+        recovered_state.apply(&entry.command);
+    }
+
+    assert_eq!(replayed.len(), 3);
+    assert_eq!(
+        recovered_state.active_graphs.get("graph_a"),
+        Some(&"{\"nodes\":[]}".to_string())
+    );
+    assert!(
+        recovered_state.running_allocations.is_empty(),
+        "completed tasks should not remain allocated after recovery"
+    );
 
     let _ = remove_dir_all(PathBuf::from("storage").join(node_id));
 }
